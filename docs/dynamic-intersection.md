@@ -29,6 +29,7 @@ python -B DEMO/scripts/intersection_dreamer.py analyze --output-dir DEMO/outputs
 python -B DEMO/scripts/intersection_dreamer.py train --episodes 2 --size smoke --relay off --capacity 80 --threads 1 --output-dir DEMO/outputs/intersection_train_off
 python -B DEMO/scripts/intersection_dreamer.py train --episodes 2 --size smoke --relay on --capacity 80 --threads 1 --output-dir DEMO/outputs/intersection_train_on
 python -B DEMO/scripts/intersection_dreamer.py evaluate --model-path DEMO/outputs/intersection_train_on/model.pt
+python -B -m unittest discover -s DEMO/tests -v
 ```
 
 输出目录必须不存在。正式规模可省略 `--size smoke`；上述 2 回合仅验证训练、有限损失、合法动作及保存重载。训练结果包含初始化和训练后评估，以及不通信、freshness、车辆对预测三种规则在相同窗口的评估。目标系数沿用原设置；任务定义变化后，原冲突点实验的原始 J 不宜直接比较。
@@ -39,6 +40,18 @@ python -B DEMO/scripts/intersection_dreamer.py evaluate --model-path DEMO/output
 
 评估时重新读取元数据中的输入路径；配置校验不检测同一路径下 CSV 内容被替换，因此复现实验需要保留原始输入文件。
 
+## 单条消息的反事实回报
+
+从仓库根目录运行，输出目录须为新目录。
+
+```powershell
+python -B DEMO/scripts/intersection_dreamer.py counterfactual --model-path DEMO/outputs/intersection_20261118_train_off/model.pt --horizon 5 --audit-stride 1 --output-dir DEMO/outputs/my_counterfactual
+```
+
+该入口载入已有动态路口模型，在验证和测试窗口逐步比较“本步单发一条合法消息”与“本步静默”。每种可用链路类型按固定随机种子均匀抽取一条候选。每条分支从同一 RSU 后验出发，首步执行指定动作，后续使用同一贪心 Actor 和各自分支的观测。世界模型使用确定性隐状态转移和自己的预测观测，累加最多五步的奖励，含干预当步，遇到回合末尾截短。预测回报差等于发送分支累计奖励减去静默分支累计奖励。调度器在候选中选择预测净收益最高的消息，最高净收益小于或等于零时静默。它每步最多发送一条，原 Actor 仍使用原有的多消息预算。
+
+配对回放从同一时刻的环境和车辆缓存分别执行两条分支，读取记录轨迹上的实际任务损失与发送费用。每个分支的后续 Actor 可因收到的观测不同而采取不同动作。实测结果仅供评估。输出 `result.json` 中的 `messages` 记录车辆身份、时刻、两支回报及其差值，`splits` 对照模型与回放的符号一致数、平均绝对误差，以及三种调度策略的整回合目标。`--audit-stride 1` 核验每一步，其他正整数指定核验间隔，末步始终核验。
+
 ## 当前数据规模
 
 当前 CSV 为 37.60 秒、142 帧、5,991 条记录，136 个原始车辆 ID 对应 139 次 visit，每帧约 33–52 辆车。全记录有 39 个符合定义的不同车辆对交叉事件；事件数不同于周期查询正例数。
@@ -46,3 +59,16 @@ python -B DEMO/scripts/intersection_dreamer.py evaluate --model-path DEMO/output
 默认切分得到 3 个训练回合、1 个验证回合、1 个测试回合。可评分查询分别为 524、83、73，正例分别为 24、6、2；另有 376 个不可评估查询。训练与验证/测试分别仍共享 32/14 个 visit，时间切分不等于独立路口、独立场景验证。
 
 这批数据可以验证接入与训练流程，尚不足以支撑稳定性能或泛化结论。应补充更长记录、更多独立 session、不同流量和路口，并增加独立测试集风险事件。当前沿用已有建筑数据和 RSU 坐标；若新 CSV 来自修改后的地图，需要替换对应几何与部署配置。
+
+## 长时录制完成后待评估的事项
+
+首轮部署目标是让固定 RSU 服务训练时的同一路口。以 23 步（按现有采样间隔约 6 秒）和 80 个匿名槽位为比较起点，以下选择待新数据收齐后决定。
+
+窗口长度也待确定。现有 37.6 秒样例中，排除在录制首帧或末帧仍在场的 visit 后，有 56 次进出记录且中间无缺帧。按在场帧数计，中位数为 62 帧，只有 4 次在 23 帧以内。长记录到位后，应同时统计车辆停留时长和消息发送到影响判断的时延，再用相同训练步数在同路口留出时段比较不同窗长。训练序列长度和反事实推演步数可分别设置。
+
+| 待定事项 | 用新数据判断什么 |
+|---|---|
+| 短窗和身份容量 | 分别统计每帧在场车辆数、每个短窗累计出现的不同 visit 数及其峰值。后者决定现有槽位能否容纳该窗口。若连续运行，另查离场车辆的缓存、在途消息和隐状态何时仍被引用，再决定是否需要回收槽位及如何隔离新旧身份。 |
+| 窗口边界和回报 | 用同一段轨迹比较独立重置与连续回放。重点核对窗末发出的消息有多少在下一窗才可用，以及清空缓存和 RSU 记忆是否改变后续判断或“发送减静默”的回报差。据此选择独立短窗、带前序历史的短窗，或连续回放后分段训练。 |
+| 同路口部署评估 | 按录制 session 或连续时段先划分训练、验证和测试，再在各分区内切窗。核对各时段的车流量、独立交叉事件数和有正收益的消息数，并检查标签所需的未来轨迹是否都在所属分区内。优先用同一路口较晚的完整时段检验持续运行效果。 |
+| 随机初始化与模仿学习 | 根据训练分区中可用示范的数量和质量，决定是否比较两种初始化方式。若开展对照，教师示范仅取自训练分区，两组使用相同的在线交互预算和留出时段，同时比较风险漏报、发送量和总目标 J。 |
